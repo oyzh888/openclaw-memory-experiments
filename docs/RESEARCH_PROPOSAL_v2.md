@@ -1,8 +1,8 @@
 # Research Proposal v2: Memory Lifecycle Analysis in Externalized Agent Memory Systems
 
 > Authors: Gina Wang, Zhihao (Steve) Ouyang
-> Updated: 2026-04-27
-> Status: Active — incorporates pilot findings + QF-Bench methodology lessons
+> Updated: 2026-04-29
+> Status: Active — incorporates pilot findings + QF-Bench methodology + infrastructure design
 
 ---
 
@@ -31,6 +31,8 @@ Current memory benchmarks (AMA-Bench, KARMA, MemInsight) focus primarily on reca
 | storage/consistency failures | 0/6 | Not the bottleneck |
 
 **Critical limitation**: Phase 0 used CLI-mode prompts (all facts in context), not real OpenClaw memory operations. The finding tells us about LLM behavior, not about the memory system.
+
+**Gap between pilot and real OpenClaw**: Pilot data is a single JSON with prompt_text + raw_response (one-shot QA). Real OpenClaw sessions are JSONL streams with user → assistant (thinking + tool calls) → toolResult → ... across N turns with memory_search/memory_get operations. The pilot completely skips the retrieval → injection layer, which is where information loss most likely occurs.
 
 ## 4. Research Design
 
@@ -63,11 +65,13 @@ For each scenario, run **five conditions**:
 
 **Interpretation matrix:**
 
-| If A ≈ B | Memory system adds no value → problem is in the system design |
-| If A << C | Memory retrieval/injection loses information → fix injection |
-| If A ≈ C | Memory system works; LLM is the bottleneck → fix prompting |
-| If D << A | Agent can't self-retrieve effectively → fix search/ranking |
-| If E fails | Consistency mechanism is broken → fix update detection |
+| Result Pattern | Diagnosis | Action |
+|---------------|-----------|--------|
+| A ≈ B | Memory system adds no value | Redesign memory system |
+| A << C | Retrieval/injection loses information | Fix injection pipeline |
+| A ≈ C | Memory system works; LLM is the bottleneck | Fix prompting/model |
+| D << A | Agent can't self-retrieve effectively | Fix search/ranking |
+| E fails | Consistency mechanism is broken | Fix update detection |
 
 ### 4.3 Scenario Design
 
@@ -159,76 +163,274 @@ Run all conditions on at least 3 models:
 
 This isolates "model capability" from "system design" effects.
 
-## 5. Infrastructure
+## 5. Infrastructure: Reproducible Testing Environment
 
-### 5.1 Runner Architecture
+### 5.1 Design Principles
+
+Two competing needs:
+1. **Reproducibility** — pinned versions, isolated environment, deterministic setup
+2. **Realism** — testing real OpenClaw memory behavior, not a mock
+
+Solution: **Docker locks the environment; Session Snapshots lock the state.**
+
+### 5.2 Docker Image
+
+```dockerfile
+FROM node:24-slim
+
+# Pin OpenClaw version for reproducibility
+RUN npm install -g openclaw@x.y.z
+
+# Minimal config: model API key only, no Telegram/Signal/etc.
+COPY openclaw-test.json /root/.openclaw/openclaw.json
+
+# Test runner + scoring
+COPY runner/ /runner/
+COPY scorers/ /scorers/
+
+WORKDIR /workspace
+COPY entrypoint.sh /entrypoint.sh
+ENTRYPOINT ["/entrypoint.sh"]
+```
+
+**Image size estimate**: ~500MB (Node.js 300MB + OpenClaw ~200MB). No GPU needed.
+
+### 5.3 Session Snapshots
+
+The key insight: **OpenClaw memory is just files** (MEMORY.md, memory/*.md). Snapshots are cheap.
+
+We need 4 snapshot types to test different conversation states:
 
 ```
-benchmarks/scenarios.json
-        │
-        ├──→ runners/run_cli.py         (direct LLM, no memory system)
-        ├──→ runners/run_openclaw.py     (full OpenClaw session)
-        │         │
-        │         ├── Create session with MEMORY.md
-        │         ├── Send initial facts as messages
-        │         ├── Send update facts as new messages
-        │         ├── Send decision prompt
-        │         └── Extract transcript (memory_read/write/search ops)
-        │
-        └──→ runners/run_oracle.py       (force-inject latest facts)
-                │
-                ▼
-        scorers/llm_judge_scorer.py + scorers/structural_scorer.py
-                │
-                ▼
-        eval/{domain}/results.csv + baseline.csv
-                │
-                ▼
-        scripts/diff_baseline.py → regression report
-        scripts/plot.py → charts
+snapshots/
+├── fresh/                          # Empty session — test memory from scratch
+│   └── workspace/
+│       ├── AGENTS.md               # Minimal agent config
+│       └── SOUL.md
+│
+├── mid_conversation_10turns/       # 10 turns in — memory has some content
+│   ├── workspace/
+│   │   ├── MEMORY.md               # 5 stored facts
+│   │   ├── memory/2026-04-15.md    # Daily notes
+│   │   └── AGENTS.md
+│   └── session.jsonl               # 10-turn conversation history
+│
+├── heavy_context_80pct/            # Near context limit — compression zone
+│   ├── workspace/
+│   │   ├── MEMORY.md               # 20+ stored facts
+│   │   └── memory/*.md             # Multiple days of notes
+│   └── session.jsonl               # 50+ turn conversation
+│
+└── cross_session/                  # Simulates "next day" — new session, old memory
+    ├── workspace/
+    │   ├── MEMORY.md               # Rich memory from prior sessions
+    │   └── memory/*.md
+    └── (no session.jsonl — fresh session reads from files only)
 ```
 
-### 5.2 Regression Tracking
+**Snapshot size**: ~1-5MB each (text files only).
 
-Every eval run:
-1. Scores saved to `eval/{domain}/results_{timestamp}.csv`
-2. Auto-compared against `baseline.csv`
-3. Diff report generated: which metrics improved/degraded
-4. If any metric degrades >10%, flag for human review
+### 5.4 Test Execution Flow
 
-### 5.3 Repo Structure
+```bash
+#!/bin/bash
+# entrypoint.sh — runs inside Docker container
+
+# 1. Restore snapshot
+cp -r /snapshots/$SNAPSHOT_NAME/* /workspace/
+
+# 2. Start OpenClaw gateway (headless, no external channels)
+openclaw gateway start --headless &
+sleep 3
+
+# 3. Run scenario
+python3 /runner/run_scenario.py \
+  --scenario /benchmarks/$SCENARIO_FILE \
+  --condition $CONDITION \       # A/B/C/D/E
+  --model $MODEL \               # haiku/sonnet/opus
+  --output /output/
+
+# 4. Export session transcript for analysis
+cp /root/.openclaw/agents/*/sessions/*.jsonl /output/
+
+# 5. Score results
+python3 /scorers/score.py \
+  --results /output/ \
+  --output /output/scores.json
+```
+
+Each run:
+1. Docker container starts → copies snapshot → starts OpenClaw
+2. Runner sends scenario messages to OpenClaw session
+3. Collects full transcript (including all memory_search/memory_get calls)
+4. Scores results
+5. Container destroyed (clean slate for next run)
+
+### 5.5 Disk & Cost Estimates
+
+```
+Docker image:           ~500MB  (shared across all runs)
+Per snapshot:           ~1-5MB  (text files)
+Per run output:         ~50KB   (transcript + scores)
+
+Full eval (30 scenarios × 5 conditions × 4 snapshots × 3 models):
+  = 1,800 runs
+  Output: ~90MB
+  API cost: ~1,800 × $0.01-0.10 = $18-180 (model dependent)
+
+Total disk: < 1GB
+```
+
+### 5.6 Generalization: MemoryInterface Abstraction
+
+To test beyond OpenClaw, we abstract the memory system into a standard interface:
+
+```python
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+
+@dataclass
+class MemoryItem:
+    content: str
+    metadata: dict      # timestamp, source, type
+    score: float        # retrieval relevance score
+
+class MemoryInterface(ABC):
+    """Any agent framework's memory reduces to these 4 operations."""
+
+    @abstractmethod
+    def write(self, key: str, content: str, metadata: dict) -> None:
+        """Store a fact to persistent memory."""
+
+    @abstractmethod
+    def search(self, query: str, top_k: int = 5) -> list[MemoryItem]:
+        """Retrieve relevant memories by semantic search."""
+
+    @abstractmethod
+    def get_context(self) -> str:
+        """Return what actually enters the LLM context window."""
+
+    @abstractmethod
+    def get_decision(self, prompt: str) -> str:
+        """Send a decision prompt and return the agent's output."""
+```
+
+**Adapters for each framework:**
+
+```
+MemoryInterface
+├── OpenClawAdapter       # MEMORY.md + memory_search + session transcripts
+│   └── Runs inside Docker with pinned OpenClaw version
+├── LangChainAdapter      # ConversationBufferMemory / VectorStoreMemory
+│   └── Direct Python API calls
+├── ClaudeCodeAdapter     # CLAUDE.md + session memory
+│   └── Via Codex CLI
+├── AutoGenAdapter        # Teachable agent memory
+│   └── Via AutoGen Python API
+└── RawLLMAdapter         # No memory system (baseline control)
+    └── Direct API call with all facts in prompt
+```
+
+**Benefits:**
+1. Scenarios written once, shared across all frameworks
+2. Scoring written once, shared across all frameworks
+3. Direct cross-framework comparison: "OpenClaw memory vs. LangChain memory vs. no memory"
+4. Adding a new framework = writing one adapter file
+
+### 5.7 Runner Architecture (Complete)
+
+```
+benchmarks/
+├── temporal_update/scenarios.json
+├── context_pressure/scenarios.json
+└── cross_session/scenarios.json
+        │
+        ├──→ adapters/openclaw_adapter.py    (Docker + real OpenClaw)
+        ├──→ adapters/langchain_adapter.py   (direct Python)
+        ├──→ adapters/raw_llm_adapter.py     (baseline, no memory)
+        │
+        ▼
+    scorers/
+    ├── structural_scorer.py    (automated checks)
+    └── llm_judge_scorer.py     (semantic scoring)
+        │
+        ▼
+    eval/{framework}/{domain}/
+    ├── results_{timestamp}.csv
+    ├── baseline.csv
+    └── charts/
+        │
+        ▼
+    scripts/
+    ├── diff_baseline.py  → regression report
+    ├── compare_frameworks.py → cross-framework analysis
+    └── plot.py → visualization
+```
+
+### 5.8 Repo Structure
 
 ```
 openclaw-memory-eval/
 ├── README.md
+├── Dockerfile
+├── docker-compose.yml
+├── Makefile                         # make build, make eval, make compare
+├── openclaw-test.json               # Minimal OpenClaw config for testing
+├── entrypoint.sh
+│
 ├── benchmarks/
 │   ├── temporal_update/scenarios.json
-│   ├── context_pressure/scenarios.json      # Phase 2
-│   └── cross_session/scenarios.json         # Phase 3
+│   ├── context_pressure/scenarios.json
+│   └── cross_session/scenarios.json
+│
+├── snapshots/
+│   ├── fresh/workspace/
+│   ├── mid_conversation_10turns/
+│   ├── heavy_context_80pct/
+│   └── cross_session/
+│
+├── adapters/
+│   ├── base.py                      # MemoryInterface ABC
+│   ├── openclaw_adapter.py
+│   ├── langchain_adapter.py
+│   ├── claude_code_adapter.py
+│   └── raw_llm_adapter.py
+│
 ├── runners/
-│   ├── run_cli.py
-│   ├── run_openclaw.py
-│   └── run_oracle.py
+│   ├── run_scenario.py              # Main entry point
+│   ├── run_batch.py                 # Batch all scenarios × conditions × models
+│   └── run_single.py               # Debug: run one scenario interactively
+│
 ├── scorers/
 │   ├── structural_scorer.py
 │   ├── llm_judge_scorer.py
-│   └── calibration/                         # Hand-scored examples for judge calibration
-├── eval/
-│   └── temporal_update/
-│       ├── results.csv
-│       ├── baseline.csv
-│       └── charts/
+│   └── calibration/                 # Hand-scored examples for judge validation
+│       └── calibration_set.json
+│
+├── eval/                            # Generated outputs (gitignored except baselines)
+│   ├── openclaw/temporal_update/
+│   │   ├── results.csv
+│   │   ├── baseline.csv
+│   │   └── charts/
+│   └── langchain/temporal_update/
+│
 ├── scripts/
 │   ├── plot.py
 │   ├── diff_baseline.py
-│   └── gen_scenarios.py                     # LLM-assisted scenario generation
+│   ├── compare_frameworks.py
+│   └── gen_scenarios.py             # LLM-assisted scenario generation
+│
 ├── docs/
-│   ├── RESEARCH_PROPOSAL.md                 # This file
+│   ├── RESEARCH_PROPOSAL.md         # This document
+│   ├── INFRASTRUCTURE.md            # Detailed setup & Docker guide
 │   ├── findings/
 │   │   └── 2026-04-27_pilot_v0.md
 │   └── references/
+│
 └── .github/
-    └── workflows/eval.yml                   # CI: run eval on PR, compare baseline
+    └── workflows/
+        ├── eval.yml                 # CI: run eval on PR, compare baseline
+        └── build.yml                # CI: build & test Docker image
 ```
 
 ## 6. Timeline
@@ -236,20 +438,21 @@ openclaw-memory-eval/
 | Phase | Duration | Deliverable | Success Criteria |
 |-------|----------|-------------|-----------------|
 | 0 (done) | — | 6-scenario pilot, initial finding | ✅ Proved probe works |
-| 1: Infrastructure | 1 week | Clean repo, LLM judge, baseline tracking | Can run `make eval` and get scored results |
+| 1: Infrastructure | 1 week | Docker image, snapshots, Makefile, LLM judge | `make eval` produces scored results |
 | 2: Scale & Harden | 2 weeks | 30+ scenarios, multi-model, reviewed scenarios | Inter-judge agreement >90%; results stable across 3 runs |
-| 3: OpenClaw Integration | 2-3 weeks | run_openclaw.py, 5-condition comparison, token profiling | Can measure all 4 pipeline stages separately |
-| 4: Interventions | 2 weeks | Position/format/salience/compression experiments | At least one intervention shows >20% improvement in decision_use |
-| 5: Generalization | 2 weeks | Cross-system comparison, technical report | Findings framed as general LLM harness recommendations |
+| 3: OpenClaw Integration | 2-3 weeks | OpenClaw adapter + Docker, 5-condition comparison, token profiling | Can measure all 4 pipeline stages separately |
+| 4: Interventions | 2 weeks | Position/format/salience/compression experiments | ≥1 intervention shows >20% improvement in decision_use |
+| 5: Generalization | 2 weeks | LangChain + Raw LLM adapters, cross-framework report | Cross-framework comparison with statistical significance |
 
 ## 7. Expected Contributions
 
 1. **Four-stage memory pipeline model** (Write → Retrieve → Inject → Utilize) with independent measurement at each stage — more granular than existing recall-only benchmarks
 2. **Recall-Application Gap quantification** — first systematic measurement of the gap between "agent can recall" and "agent actually uses in decisions"
 3. **Context window pressure analysis** with Safe/Compression/Failure-Risk zones tied to observable memory behavior
-4. **Role-aware + step-aware memory design** tested on real agent workflows, not synthetic tasks
-5. **Actionable recommendations** for any LLM harness layer on how to inject external context to maximize utilization
-6. **Reproducible benchmark** with regression tracking, applicable to evaluating memory improvements in any agent framework
+4. **Reproducible Docker-based evaluation framework** with session snapshots, applicable to any externalized memory system
+5. **MemoryInterface abstraction** enabling cross-framework comparison (OpenClaw vs. LangChain vs. Claude Code vs. baseline)
+6. **Role-aware + step-aware memory design** tested on real agent workflows, not synthetic tasks
+7. **Actionable recommendations** for any LLM harness layer on how to inject external context to maximize utilization
 
 ## 8. Relation to Prior Work
 
@@ -260,17 +463,19 @@ openclaw-memory-eval/
 | MemInsight (Salama et al., 2025) | Automatic memory augmentation | We measure whether augmented memory actually gets used |
 | ACON (Kang et al., 2025) | Context compression | We test compression's effect on memory utilization, not just fit |
 | KARMA (Wang et al., 2024) | Embodied agent memory | We extend to knowledge-work agents with structured decisions |
-| QF-Bench methodology | Rigorous benchmark design | We adopt oracle ground truth, multi-model, regression tracking |
+| QF-Bench methodology | Rigorous benchmark design | We adopt oracle ground truth, multi-model, Docker isolation, regression tracking |
 
 ## 9. Risk & Mitigation
 
 | Risk | Impact | Mitigation |
 |------|--------|------------|
-| OpenClaw session API changes | Breaks run_openclaw.py | Pin OpenClaw version; abstract session interface |
-| LLM-as-judge inconsistency | Unreliable scoring | Calibration set; structural checks as fallback |
+| OpenClaw API changes between versions | Breaks adapter | Pin version in Docker; version matrix testing |
+| LLM-as-judge inconsistency | Unreliable scoring | Calibration set; structural checks as fallback; multi-judge consensus |
 | Small scenario count | Weak statistical power | LLM-assisted generation + human review pipeline |
-| Model API cost | Budget overrun | Start with Haiku; only run Opus on final evaluation |
-| Findings are OpenClaw-specific | Limited generalizability | Test at least one non-OpenClaw harness (e.g., raw LangChain memory) |
+| Model API cost at scale | Budget overrun | Start with Haiku; only run Opus on final evaluation |
+| Findings are OpenClaw-specific | Limited generalizability | MemoryInterface + ≥2 framework adapters |
+| Docker container startup overhead | Slow iteration | Pre-built image cached; only rebuild on OpenClaw version change |
+| Snapshot state doesn't match real usage | Ecological validity concern | Generate snapshots from real recorded sessions, not synthetic data |
 
 ---
 
